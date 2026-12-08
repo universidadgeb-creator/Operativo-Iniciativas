@@ -185,6 +185,8 @@
   }
   .open-wa:hover{ background:#1fb958; }
 
+  .pill.espera{ background:var(--red-bg); color:var(--red-text); }
+  .espera-nota{ font-size:11.5px; color:var(--red-text); margin-top:4px; }
   .footnote{
     font-size:11.5px; color:var(--text-soft); display:flex; align-items:center; gap:6px;
     padding:12px 4px;
@@ -344,6 +346,7 @@
         <span class="mes-badge" id="mesBadge"></span>
       </div>
       <div class="guardia-grid" id="guardiaGrid"></div>
+      <div class="footnote" id="bajaEmpresaNota" style="display:none;"></div>
     </div>
 
     <!-- TABLA COMPLETA -->
@@ -351,6 +354,9 @@
       <div class="section-title">Todos los donadores</div>
       <div class="filters">
         <input type="text" id="fSearch" placeholder="buscar nombre o sucursal…">
+        <select id="fSucursal">
+          <option value="">todas las sucursales</option>
+        </select>
         <select id="fTipo">
           <option value="">todos los tipos</option>
           <option>O+</option><option>O-</option><option>A+</option><option>A-</option>
@@ -496,6 +502,9 @@ async function fetchSheetTab(tabName){
         if(val === null || val === undefined) val = "";
         if(col === "Telefono_WA") val = formatTel(val);
         obj[col] = val;
+        // Fecha "cruda" (Date(y,m,d) de gviz) para poder calcular plazos sin
+        // depender del formato regional con que el Sheet muestra la fecha.
+        if(col === "Fecha_Donacion" || col === "Pausado_Hasta") obj["_raw_"+col] = cell ? cell.v : "";
       });
       return obj;
     });
@@ -567,6 +576,55 @@ function esPausado(d){
   return (d.Estado || "").trim().toLowerCase() === "pausado";
 }
 
+/* ---- Fechas ---- */
+// Acepta "Date(y,m,d,...)" de gviz, "dd/mm/yyyy" o "yyyy-mm-dd".
+function gvizDateToJs(v){
+  if(v === null || v === undefined || v === "") return null;
+  if(v instanceof Date) return v;
+  var s = String(v).trim();
+  var m = s.match(/^Date\((\d+),(\d+),(\d+)/);
+  if(m) return new Date(+m[1], +m[2], +m[3]);
+  m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if(m) return new Date(+m[1], +m[2]-1, +m[3]);
+  m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if(m) return new Date(+m[3], +m[2]-1, +m[1]);
+  return null;
+}
+function fmtFechaLarga(f){
+  return f ? f.toLocaleDateString("es-MX", { day:"numeric", month:"long", year:"numeric" }) : "";
+}
+const MESES_ESPERA = 3;
+
+// Fecha hasta la que NO se debe contactar a alguien para pedirle donar
+// (tiempo de espera de 3 meses tras una donación). Toma lo más tardío entre
+// la pausa automática del Sheet (Pausado_Hasta) y la última donación
+// registrada en el historial + 3 meses — así se respeta aunque el servidor
+// no haya llenado Pausado_Hasta. Devuelve null si ya puede contactarse.
+function esperaHasta(d){
+  if(esBaja(d)) return null;
+  var limite = null;
+  if(esPausado(d)){
+    var ph = gvizDateToJs(d._raw_Pausado_Hasta) || gvizDateToJs(d.Pausado_Hasta);
+    if(ph) limite = ph;
+  }
+  getHistorialDonador(HISTORIAL, d.Nombre).forEach(function(h){
+    if(!esSi(h.Dono)) return;
+    var f = gvizDateToJs(h._raw_Fecha_Donacion) || gvizDateToJs(h.Fecha_Donacion);
+    if(!f) return;
+    var fin = new Date(f.getFullYear(), f.getMonth() + MESES_ESPERA, f.getDate());
+    if(!limite || fin > limite) limite = fin;
+  });
+  if(!limite) return null;
+  var hoy = new Date(); hoy.setHours(0,0,0,0);
+  return limite > hoy ? limite : null;
+}
+
+// Personas con "baja de empresa" (pestaña Colaboradores): se conservan en el
+// Sheet, pero ya no se muestran en esta página.
+function esBajaEmpresa(nombre){ return BAJA_EMPRESA_SET.has(normNombre(nombre)); }
+function donadoresVisibles(){ return DONADORES.filter(function(d){ return !esBajaEmpresa(d.Nombre); }); }
+function historialVisible(){ return HISTORIAL.filter(function(h){ return !esBajaEmpresa(h.Nombre); }); }
+
 function getMomentosDisponibles(d, historial){
   if(esPendienteSeguimiento(d)){
     return ["Bienvenida"];
@@ -579,7 +637,10 @@ function getMomentosDisponibles(d, historial){
   }
 
   var momentos = [];
-  if((d.Mes_Guardia || "").toLowerCase() === MES_ACTUAL){
+  if(esperaHasta(d)){
+    // En tiempo de espera tras donar: nada de "guardia"/"llamado a donar";
+    // solo agradecer y pedir el talón.
+  } else if((d.Mes_Guardia || "").toLowerCase() === MES_ACTUAL){
     momentos.push("Guardias del mes", "Llamado a donar");
   } else {
     momentos.push("Guardias del mes");
@@ -649,17 +710,20 @@ function buildCopyMap(){
 }
 
 function renderMetrics(){
-  const total = DONADORES.length;
-  const activos = DONADORES.filter(d => (d.Estado||"").toLowerCase() === "activo").length;
-  const pausados = DONADORES.filter(esPausado).length;
-  const guardiaMes = DONADORES.filter(d => (d.Mes_Guardia||"").toLowerCase() === MES_ACTUAL).length;
-  const donacionesCiclo = HISTORIAL.filter(h => h.Dono === "Sí").length;
-  const seguimiento = DONADORES.filter(esPendienteSeguimiento).length;
+  const vis = donadoresVisibles();
+  const total = vis.length;
+  const activos = vis.filter(d => (d.Estado||"").toLowerCase() === "activo").length;
+  const pausados = vis.filter(esPausado).length;
+  const guardiaMes = vis.filter(d => (d.Mes_Guardia||"").toLowerCase() === MES_ACTUAL).length;
+  const donacionesCiclo = historialVisible().filter(h => h.Dono === "Sí").length;
+  const seguimiento = vis.filter(esPendienteSeguimiento).length;
+  const enEspera = vis.filter(d => esperaHasta(d)).length;
 
   const metrics = [
     { val: total, lbl: "donadores registrados" },
     { val: activos, lbl: "activos" },
     { val: pausados, lbl: "pausados" },
+    { val: enEspera, lbl: "en espera tras donar (no contactar)" },
     { val: guardiaMes, lbl: `de guardia en ${MES_ACTUAL}` },
     { val: donacionesCiclo, lbl: "donaciones (historial)" },
   ];
@@ -679,19 +743,31 @@ function renderMetrics(){
   `;
 
   document.getElementById("metricsGrid").innerHTML = html;
+
+  const ocultos = DONADORES.length - total;
+  const nota = document.getElementById("bajaEmpresaNota");
+  if(nota){
+    nota.style.display = ocultos > 0 ? "flex" : "none";
+    nota.textContent = ocultos > 0
+      ? `${ocultos} ${ocultos===1?'persona con baja de empresa no se muestra':'personas con baja de empresa no se muestran'} en esta página (siguen guardadas en el Sheet).`
+      : "";
+  }
 }
 
 function renderGuardias(){
   document.getElementById("mesBadge").textContent = MES_ACTUAL.charAt(0).toUpperCase() + MES_ACTUAL.slice(1) + " " + new Date().getFullYear();
 
   const copyMap = buildCopyMap();
-  const deGuardia = DONADORES.filter(d =>
-    (d.Mes_Guardia||"").toLowerCase() === MES_ACTUAL && (d.Estado||"").toLowerCase() === "activo"
+  const sucursal = (document.getElementById("fSucursal")||{}).value || "";
+  const deGuardia = donadoresVisibles().filter(d =>
+    (d.Mes_Guardia||"").toLowerCase() === MES_ACTUAL
+    && ((d.Estado||"").toLowerCase() === "activo" || (esPausado(d) && esperaHasta(d)))
+    && (!sucursal || (d.Sucursal||"").trim() === sucursal)
   );
 
   const grid = document.getElementById("guardiaGrid");
   if(deGuardia.length === 0){
-    grid.innerHTML = `<div class="footnote">No hay donadores con guardia asignada este mes.</div>`;
+    grid.innerHTML = `<div class="footnote">No hay donadores con guardia asignada este mes${sucursal ? ' en ' + sucursal : ''}.</div>`;
     return;
   }
 
@@ -720,6 +796,7 @@ function renderGuardias(){
         </div>
         <span class="pill ${tc}">${d.Tipo_Sangre||"—"}</span>
         ${isSeg ? `<span class="pill seguimiento-tag">🏳 seguimiento</span>` : ``}
+        ${esperaHasta(d) ? `<span class="pill espera">⏳ No contactar hasta ${fmtFechaLarga(esperaHasta(d))}</span>` : ``}
         <div class="gactions">${btns}</div>
         <button class="reg-btn" onclick="toggleFormDonacion('${formId}')">+ Registrar donación</button>
         <div class="inline-form" id="${formId}">
@@ -803,6 +880,12 @@ function renderTabla(filtered){
     if(baja){
       segCell = `<span class="pill inactivo">Dado de baja</span> `
         + `<button class="reactivar-btn" onclick="reactivarSv('${encodeURIComponent(d.Nombre)}', this)">↺ Reactivar</button>`;
+    } else if(esperaHasta(d)){
+      segCell = `<span class="pill espera">⏳ En espera tras donar</span>`
+        + `<div class="espera-nota">No contactar para donar hasta el ${fmtFechaLarga(esperaHasta(d))}</div>`
+        + (pausado
+            ? `<button class="reactivar-btn" onclick="reactivarSv('${encodeURIComponent(d.Nombre)}', this)">↺ Reactivar</button>`
+            : `<button class="atender-btn" style="color:var(--red-text); background:var(--red-bg); border-color:#f0c7c7;" onclick="marcarBaja('${encodeURIComponent(d.Nombre)}', this)">✕ dar de baja</button>`);
     } else if(pausado){
       const hastaTxt = d.Pausado_Hasta ? ` — hasta ${d.Pausado_Hasta}` : ` — manual`;
       segCell = `<span class="pill seguimiento-tag">⏸ Pausado${hastaTxt}</span> `
@@ -927,9 +1010,11 @@ function applyFilters(){
   const tipo = document.getElementById("fTipo").value;
   const estado = document.getElementById("fEstado").value;
   const seguimiento = document.getElementById("fSeguimiento").value;
+  const sucursal = document.getElementById("fSucursal").value;
 
-  const filtered = DONADORES.filter(d => {
+  const filtered = donadoresVisibles().filter(d => {
     const matchQ = !q || (d.Nombre||"").toLowerCase().includes(q) || (d.Sucursal||"").toLowerCase().includes(q);
+    if(sucursal && (d.Sucursal||"").trim() !== sucursal) return false;
     const matchTipo = !tipo || d.Tipo_Sangre === tipo;
     const matchEstado = !estado || d.Estado === estado;
     const matchSeg = !seguimiento || (seguimiento === "Si" && esPendienteSeguimiento(d));
@@ -937,6 +1022,17 @@ function applyFilters(){
   });
 
   renderTabla(ordenGenerico(sortState, filtered));
+}
+
+function llenarSucursales(){
+  const sel = document.getElementById("fSucursal");
+  if(!sel) return;
+  const actual = sel.value;
+  const sucs = [...new Set(donadoresVisibles().map(d => (d.Sucursal||"").trim()).filter(Boolean))]
+    .sort((a,b) => a.localeCompare(b, "es"));
+  sel.innerHTML = '<option value="">todas las sucursales</option>'
+    + sucs.map(s => `<option value="${s}">${s}</option>`).join("");
+  if(sucs.includes(actual)) sel.value = actual;
 }
 
 /* ============================================================
@@ -1007,16 +1103,20 @@ async function guardarDonacion(formId, nombreEnc){
       ["_mes","_dono","_fecha","_talon","_notas"].forEach(s => {
         const el = document.getElementById(formId+s); if(el) el.value="";
       });
+      // Refleja la donación de inmediato (no esperar a recargar el Sheet).
+      HISTORIAL.push({ Nombre: nombre, Mes: mes, Año: año, Dono: dono, Fecha_Donacion: fecha,
+                       _raw_Fecha_Donacion: fecha, Talon_Recibido: "", Notas: "" });
+      renderMetrics(); renderGuardias(); applyFilters(); applyHistorialFilters();
       fetchSheetTab(TABS.historial).then(h => {
-        HISTORIAL = h.filter(x => x.Nombre && x.Nombre.trim() !== "");
-        renderGuardias();
+        HISTORIAL = h.filter(x => x.Nombre && x.Nombre.trim() !== "" && !x.Nombre.startsWith("(ejemplo)"));
+        renderMetrics(); renderGuardias(); applyFilters(); applyHistorialFilters();
       });
       if(dono === "Sí"){
         // Si donó, el servidor lo pausa 3 meses automático — refresca para
         // que se vea de una vez sin tener que recargar la página entera.
         fetchSheetTab(TABS.donadores).then(donadores => {
           DONADORES = donadores.filter(d => d.Nombre && d.Nombre.trim() !== "");
-          renderMetrics(); applyFilters();
+          renderMetrics(); renderGuardias(); applyFilters();
         });
       }
     } else {
@@ -1203,7 +1303,7 @@ function applyHistorialFilters(){
   var q = document.getElementById("fHistSearch").value.trim().toLowerCase();
   var mes = document.getElementById("fHistMes").value;
   var dono = document.getElementById("fHistDono").value;
-  var filtered = HISTORIAL.filter(function(h){
+  var filtered = historialVisible().filter(function(h){
     var matchQ = !q || (h.Nombre||"").toLowerCase().indexOf(q) >= 0;
     var matchM = !mes || (h.Mes||"").toLowerCase() === mes.toLowerCase();
     var matchD = !dono || h.Dono === dono;
@@ -1250,6 +1350,7 @@ async function guardarAlta(){
       const [donadores, colaboradores] = await Promise.all([fetchSheetTab(TABS.donadores), fetchSheetTab("Colaboradores")]);
       DONADORES = donadores.filter(d => d.Nombre && d.Nombre.trim() !== "");
       BAJA_EMPRESA_SET = new Set(colaboradores.filter(c => esSi(c.Baja_Empresa)).map(c => normNombre(c.Nombre)));
+      llenarSucursales();
       renderMetrics(); renderGuardias(); applyFilters();
       toggleAlta();
       ["na_nombre","na_sucursal","na_telefono","na_mesGuardia"].forEach(id => { document.getElementById(id).value=""; });
@@ -1294,16 +1395,18 @@ async function init(){
     console.log("🔵 renderGuardias...");
     renderGuardias();
     console.log("🔵 applyFilters...");
+    llenarSucursales();
     applyFilters();
     console.log("🔵 historial...");
     initHistorialFilters();
-    renderHistorial(HISTORIAL);
+    renderHistorial(historialVisible());
     console.log("🟢 render completo");
 
     document.getElementById("fSearch").addEventListener("input", applyFilters);
     document.getElementById("fTipo").addEventListener("change", applyFilters);
     document.getElementById("fEstado").addEventListener("change", applyFilters);
     document.getElementById("fSeguimiento").addEventListener("change", applyFilters);
+    document.getElementById("fSucursal").addEventListener("change", () => { renderGuardias(); applyFilters(); });
     document.getElementById("tablaHead").addEventListener("click", e => {
       const th = e.target.closest("th[data-campo]");
       if(th) ordenarPor(th.dataset.campo, th.dataset.tipo);

@@ -596,17 +596,11 @@ function fmtFechaLarga(f){
 const MESES_ESPERA = 3;
 
 // Fecha hasta la que NO se debe contactar a alguien para pedirle donar
-// (tiempo de espera de 3 meses tras una donación). Toma lo más tardío entre
-// la pausa automática del Sheet (Pausado_Hasta) y la última donación
-// registrada en el historial + 3 meses — así se respeta aunque el servidor
-// no haya llenado Pausado_Hasta. Devuelve null si ya puede contactarse.
+// (tiempo de espera de 3 meses tras su última donación registrada en el
+// historial). Devuelve null si ya puede contactarse.
 function esperaHasta(d){
   if(esBaja(d)) return null;
   var limite = null;
-  if(esPausado(d)){
-    var ph = gvizDateToJs(d._raw_Pausado_Hasta) || gvizDateToJs(d.Pausado_Hasta);
-    if(ph) limite = ph;
-  }
   getHistorialDonador(HISTORIAL, d.Nombre).forEach(function(h){
     if(!esSi(h.Dono)) return;
     var f = gvizDateToJs(h._raw_Fecha_Donacion) || gvizDateToJs(h.Fecha_Donacion);
@@ -637,8 +631,8 @@ function getMomentosDisponibles(d, historial){
   }
 
   var momentos = [];
-  if(esperaHasta(d)){
-    // En tiempo de espera tras donar: nada de "guardia"/"llamado a donar";
+  if(esperaHasta(d) || esPausado(d)){
+    // Pausado o en tiempo de espera tras donar: nada de "guardia"/"llamado a donar";
     // solo agradecer y pedir el talón.
   } else if((d.Mes_Guardia || "").toLowerCase() === MES_ACTUAL){
     momentos.push("Guardias del mes", "Llamado a donar");
@@ -887,16 +881,18 @@ function renderTabla(filtered){
             ? `<button class="reactivar-btn" onclick="reactivarSv('${encodeURIComponent(d.Nombre)}', this)">↺ Reactivar</button>`
             : `<button class="atender-btn" style="color:var(--red-text); background:var(--red-bg); border-color:#f0c7c7;" onclick="marcarBaja('${encodeURIComponent(d.Nombre)}', this)">✕ dar de baja</button>`);
     } else if(pausado){
-      const hastaTxt = d.Pausado_Hasta ? ` — hasta ${d.Pausado_Hasta}` : ` — manual`;
+      const ph = gvizDateToJs(d._raw_Pausado_Hasta) || gvizDateToJs(d.Pausado_Hasta);
+      const hastaTxt = ph ? ` hasta el ${fmtFechaLarga(ph)}` : (d.Pausado_Hasta ? ` hasta ${d.Pausado_Hasta}` : ` — sin fecha`);
       segCell = `<span class="pill seguimiento-tag">⏸ Pausado${hastaTxt}</span> `
+        + (d.Notas ? `<div class="espera-nota" style="color:var(--text-soft);">Motivo: ${d.Notas}</div>` : ``)
         + `<button class="reactivar-btn" onclick="reactivarSv('${encodeURIComponent(d.Nombre)}', this)">↺ Reactivar</button>`;
     } else if(isSeg){
       segCell = `<span class="pill seguimiento-tag">Pendiente</span> `
         + `<button class="atender-btn" onclick="marcarAtendido('${encodeURIComponent(d.Nombre)}', this)">✓ marcar atendido</button>`
-        + ` <button class="atender-btn" onclick="pausarSv('${encodeURIComponent(d.Nombre)}', this)">⏸ Pausar</button>`;
+        + ` <button class="atender-btn" onclick="togglePausaForm(${i})">⏸ Pausar</button>`;
     } else {
       segCell = `<button class="atender-btn" style="color:var(--red-text); background:var(--red-bg); border-color:#f0c7c7;" onclick="marcarBaja('${encodeURIComponent(d.Nombre)}', this)">✕ dar de baja</button>`
-        + ` <button class="atender-btn" onclick="pausarSv('${encodeURIComponent(d.Nombre)}', this)">⏸ Pausar</button>`;
+        + ` <button class="atender-btn" onclick="togglePausaForm(${i})">⏸ Pausar</button>`;
     }
 
     const tFormId = 'form-tbl-' + i;
@@ -904,13 +900,22 @@ function renderTabla(filtered){
     if(!bajaEmpresa){
       segCell += ' <button class="baja-empresa-btn" onclick="marcarBajaEmpresa(\''+encodeURIComponent(d.Nombre)+'\', this)" title="Da de baja en TODAS las iniciativas de la empresa (Salvando Vidas no se ve afectado)">🔴 Baja de empresa</button>';
     }
+    segCell += '<div class="inline-form" id="pz_'+i+'">'
+      + '<div class="inline-form-title">Pausar — '+d.Nombre.split(' ')[0]+'</div>'
+      + '<div class="form-row"><label>¿Por cuánto tiempo? *</label><select id="pz_'+i+'_dur" onchange="document.getElementById(\'pz_'+i+'_fechaRow\').style.display = this.value===\'fecha\' ? \'block\' : \'none\'">'
+      + '<option value="1">1 mes</option><option value="2">2 meses</option><option value="3" selected>3 meses</option><option value="6">6 meses</option><option value="12">1 año</option>'
+      + '<option value="fecha">Hasta una fecha…</option><option value="">Sin fecha (hasta reactivar a mano)</option></select></div>'
+      + '<div class="form-row" id="pz_'+i+'_fechaRow" style="display:none;"><label>Fecha de regreso</label><input type="date" id="pz_'+i+'_fecha"></div>'
+      + '<div class="form-row"><label>Comentario</label><textarea id="pz_'+i+'_com" placeholder="Motivo de la pausa">'+(d.Notas||'')+'</textarea></div>'
+      + '<div class="form-actions"><button class="btn-guardar" onclick="guardarPausa('+i+',\''+encodeURIComponent(d.Nombre)+'\', this)">Pausar</button><button class="btn-cancelar" onclick="togglePausaForm('+i+')">Cancelar</button></div>'
+      + '<div class="form-msg" id="pz_'+i+'_msg"></div>'
+      + '</div>';
     const tMesesOpts = MESES.map(function(m){ return '<option value="'+m+'">'+m.charAt(0).toUpperCase()+m.slice(1)+'</option>'; }).join("");
     const tTiposOpts = TIPOS_SANGRE.map(function(t){ return '<option value="'+t+'"'+(t===d.Tipo_Sangre?' selected':'')+'>'+t+'</option>'; }).join("");
     html += '<tr class="'+(isSeg ? 'seguimiento-row' : '')+' '+(bajaEmpresa ? 'baja-empresa-row' : '')+'">'
       + '<td><div class="name-cell">'
       + (isSeg ? '<span class="dot-new"></span>' : '')
       + '<div><div style="font-weight:600;">'+d.Nombre+'</div>'+origenTag
-      + '<button class="reg-btn" style="margin-top:4px;padding:3px 7px;font-size:11px;" onclick="editarComentarios(\''+encodeURIComponent(d.Nombre)+'\',\''+encodeURIComponent(d.Notas||"")+'\')">💬'+(d.Notas?' comentario':' agregar comentario')+'</button>'
       + '</div>'
       + '</div></td>'
       + '<td>'+(d.Sucursal||"")+'</td>'
@@ -1206,25 +1211,41 @@ async function reactivarSv(nombreEnc, btnEl){
   }
 }
 
-// Pausa manual (nunca se reactiva sola — a diferencia de la pausa automática
-// tras registrar una donación, que sí la reactiva el disparador diario).
-async function pausarSv(nombreEnc, btnEl){
+// Pausa con tiempo y comentario. Si se elige un tiempo, se guarda la fecha
+// en Pausado_Hasta y el disparador diario la reactiva sola al cumplirse.
+// "Sin fecha" deja Pausado_Hasta vacío: solo se reactiva a mano.
+function togglePausaForm(i){ toggleFormDonacion('pz_'+i); }
+
+function ymd(f){ return f.getFullYear()+'-'+String(f.getMonth()+1).padStart(2,'0')+'-'+String(f.getDate()).padStart(2,'0'); }
+
+async function guardarPausa(i, nombreEnc, btnEl){
   const nombre = decodeURIComponent(nombreEnc);
-  if(!confirm(`¿Pausar la participación de ${nombre}? No se le va a asignar guardia ni se le va a pedir donar hasta que la reactive a mano.`)) return;
-  if(btnEl){ btnEl.disabled = true; btnEl.textContent = "…"; }
+  const dur = document.getElementById('pz_'+i+'_dur').value;
+  const comentario = document.getElementById('pz_'+i+'_com').value.trim();
+  let hasta = null;
+  if(dur === 'fecha'){
+    hasta = gvizDateToJs(document.getElementById('pz_'+i+'_fecha').value);
+    if(!hasta){ showMsg('pz_'+i+'_msg','err','Elige la fecha de regreso.'); return; }
+  } else if(dur){
+    const h = new Date(); hasta = new Date(h.getFullYear(), h.getMonth() + parseInt(dur,10), h.getDate());
+  }
+  btnEl.disabled = true; btnEl.textContent = "Guardando…";
   try{
-    const r = await postData({ tipo: "sv_pausar", nombre });
-    if(r.ok){
-      const d = DONADORES.find(x => x.Nombre === nombre);
-      if(d){ d.Estado = "Pausado"; d.Pausado_Hasta = ""; }
-      renderMetrics(); renderGuardias(); applyFilters();
-    } else {
-      alert("Error: " + r.error);
-      if(btnEl){ btnEl.disabled = false; btnEl.textContent = "⏸ Pausar"; }
+    const r = await postData({ tipo: "sv_pausar", nombre, hasta: hasta ? ymd(hasta) : "", comentario });
+    if(!r.ok){ showMsg('pz_'+i+'_msg','err','Error: ' + r.error); return; }
+    // El comentario también se guarda por separado (funciona aunque el
+    // Apps Script todavía no tenga la versión que recibe "comentario").
+    await postData({ tipo: "sv_editarComentarios", nombre, comentarios: comentario });
+    const d = DONADORES.find(x => x.Nombre === nombre);
+    if(d){
+      d.Estado = "Pausado"; d.Notas = comentario;
+      d.Pausado_Hasta = hasta ? fmtFechaLarga(hasta) : ""; d._raw_Pausado_Hasta = hasta ? ymd(hasta) : "";
     }
+    renderMetrics(); renderGuardias(); applyFilters();
   } catch(e){
-    alert("No se pudo conectar con el servidor.");
-    if(btnEl){ btnEl.disabled = false; btnEl.textContent = "⏸ Pausar"; }
+    showMsg('pz_'+i+'_msg','err','No se pudo conectar con el servidor.');
+  } finally {
+    btnEl.disabled = false; btnEl.textContent = "Pausar";
   }
 }
 

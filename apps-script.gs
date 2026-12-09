@@ -462,19 +462,25 @@ function handleSvReactivar(p) {
 }
 
 // ── Salvando Vidas: Pausar participación (manual) ────────────────
-// Recibe: {tipo:"sv_pausar", nombre}. A diferencia de la pausa automática
-// tras donar (ver handleDonacion), esta deja Pausado_Hasta vacío a
-// propósito — el disparador diario solo reactiva pausas con fecha.
+// Recibe: {tipo:"sv_pausar", nombre, hasta?, comentario?}.
+// - hasta ("yyyy-mm-dd", opcional): se guarda en Pausado_Hasta y el
+//   disparador diario reactiva sola a la persona al cumplirse la fecha.
+//   Vacío = pausa sin fecha, solo se reactiva a mano.
+// - comentario (opcional): motivo de la pausa, se guarda en Notas (col G).
 function handleSvPausar(p) {
   var ws = svSheetNuevo_();
   if (!ws) return resp({ ok: false, error: "Pestaña SV_Inscritos no encontrada en el Sheet nuevo" });
 
   var nombre = (p.nombre || "").trim();
+  var hasta = "";
+  var m = String(p.hasta || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) hasta = new Date(+m[1], +m[2] - 1, +m[3]);
   var data = ws.getDataRange().getValues();
   for (var i = 1; i < data.length; i++) {
     if (String(data[i][0]).trim().toLowerCase() === nombre.toLowerCase()) {
       ws.getRange(i + 1, 5).setValue("Pausado"); // Estado (col E)
-      ws.getRange(i + 1, 10).setValue("");       // Pausado_Hasta (col J) — pausa manual, sin fecha
+      ws.getRange(i + 1, 10).setValue(hasta);    // Pausado_Hasta (col J) — vacío = sin fecha
+      if (p.comentario !== undefined) ws.getRange(i + 1, 7).setValue(p.comentario || ""); // Notas (col G)
       return resp({ ok: true });
     }
   }
